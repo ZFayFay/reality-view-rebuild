@@ -23,7 +23,7 @@ if [ ! -f logs/probe.txt ]; then
       "$GS" ls -l "$BUCKET/$split/$c/" > "logs/ls_${split}_${c}.txt" || echo "LIST FAILED $split $c"
     done
   done
-  SEG=$(grep parquet logs/ls_training_camera_image.txt | awk '{print $3}' | sort | head -1 | xargs basename)
+  SEG=$(grep parquet logs/ls_training_camera_image.txt | awk '{print $3}' | sort | sed -n 1p | xargs basename)
   echo "probe segment: $SEG"
   for c in $COMPONENTS; do
     mkdir -p "data/probe/$c"
