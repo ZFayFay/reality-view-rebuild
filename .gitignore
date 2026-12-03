@@ -1,0 +1,6 @@
+data/
+runs/
+logs/
+GO
+__pycache__/
+*.pt
