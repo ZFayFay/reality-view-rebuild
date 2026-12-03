@@ -49,3 +49,13 @@ For each frame, lidar points are colored with the camera pixels they project to,
 By seed; day vs night segments; by ego speed (below and above 5 m/s); reader accuracy on true images; results with the true previous frame (teacher forcing) for reference.
 
 Anything added after seeing results will be labeled post-hoc.
+
+## Addendum, December 3, 2026 (before the full download; only one probe segment had been inspected for its file layout)
+
+The project is also meant as a framework for other cars: anyone with several cameras and their positions should be able to run it. Three additions follow from that.
+
+- The camera encoder gets no camera identity. Each image patch is tagged with the direction of its viewing ray in the car's frame, computed from the camera calibration, so a different set of cameras can be plugged in with a calibration file.
+- During training each example keeps a random non-empty subset of the five Waymo cameras.
+- H7. The model still works with fewer cameras: using only the three front cameras (front, front-left, front-right), image error on the cells those cameras can see (cells whose true color came from one of them) is at most 10% higher than with all five cameras, for the diffusion model with the fix.
+
+What this can and cannot claim: H7 tests fewer cameras on the same car. It does not test a different car. The Tesla clips (NATIX dataset, if its license allows) are an unscored demo of a different car. The model is not real-time; frames per second on the laptop will be reported as measured.
