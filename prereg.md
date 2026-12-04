@@ -59,3 +59,9 @@ The project is also meant as a framework for other cars: anyone with several cam
 - H7. The model still works with fewer cameras: using only the three front cameras (front, front-left, front-right), image error on the cells those cameras can see (cells whose true color came from one of them) is at most 10% higher than with all five cameras, for the diffusion model with the fix.
 
 What this can and cannot claim: H7 tests fewer cameras on the same car. It does not test a different car. The Tesla clips (NATIX dataset, if its license allows) are an unscored demo of a different car. The model is not real-time; frames per second on the laptop will be reported as measured.
+
+## Addendum 2, December 3, 2026 (before the full download; one probe segment had been processed to test the code)
+
+On the probe segment a single lidar sweep colored only about 15% of the overhead cells. The true overhead image is therefore built from more than one sweep: colored lidar points that lie outside every labeled object box are also taken from the kept frames within 1 second before and after, moved into the current frame with the recorded car poses. Points inside labeled object boxes (vehicles, pedestrians, cyclists) come from the current frame only, so moving things are not smeared. Scoring rules and hypotheses are unchanged.
+
+Segments: the first 200 training and the first 50 validation segments by name (about 150 GB, the dataset's own train to validation ratio). Validation segments 1 to 10 are dev, 11 to 50 are test.
