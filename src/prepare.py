@@ -4,7 +4,8 @@
     python src/prepare.py --probe         # only the probe segment under data/probe/, writes data/probe/out.npz
 
 For each kept frame (5 Hz) one file per segment stores:
-  bev      (T, 128, 128, 3) uint8   the true overhead image: lidar points colored by the camera pixel they project to
+  bev      (T, 128, 128, 3) uint8   the true overhead image: lidar points colored by the camera pixel they project to;
+                                    points outside labeled object boxes are pooled over 1 s either side (prereg.md, addendum 2)
   mask     (T, 128, 128)    bool    cells that have at least one colored lidar point
   src      (T, 128, 128)    uint8   bit c-1 set if camera c colored a point in the cell
   cams     (T, 5, 128, 192, 3) uint8  the five camera images, width 192 (side cameras are shorter and padded below)
@@ -27,6 +28,8 @@ HALF = GRID * CELL / 2                      # 19.2 m
 Z_MAX = 2.5                                 # points higher than this above the car frame are left out (trees, bridges)
 IMG_W, IMG_H = 192, 128
 STRIDE = 2                                  # 10 Hz -> 5 Hz
+WINDOW = 5                                  # kept frames either side (1 s) used to fill in things that do not move
+REACH = 60.0                                # lidar points kept this far from the car, so they can serve nearby frames
 COMPONENTS = ["camera_image", "camera_calibration", "lidar", "lidar_calibration", "lidar_camera_projection", "lidar_pose",
               "lidar_box", "vehicle_pose"]
 K = "key.frame_timestamp_micros"
@@ -74,6 +77,16 @@ def lidar_points(rng, extr, incl, pixel_pose=None, frame_pose=None):
         inv = np.linalg.inv(frame_pose)
         p = world @ inv[:3, :3].T + inv[:3, 3]
     return p
+
+
+def in_boxes(xy, boxes, margin=0.3):
+    """True for points (N, 2) inside any box footprint (rows: frame, x, y, length, width, heading, ...), grown by a margin."""
+    inside = np.zeros(len(xy), bool)
+    for b in boxes:
+        d = xy - b[1:3]
+        c, s = np.cos(b[5]), np.sin(b[5])
+        inside |= (np.abs(d[:, 0] * c + d[:, 1] * s) < b[3] / 2 + margin) & (np.abs(-d[:, 0] * s + d[:, 1] * c) < b[4] / 2 + margin)
+    return inside
 
 
 def beam_inclinations(cal, H):
@@ -130,9 +143,15 @@ def process_segment(files, out):
         sh = r["[LiDARPoseComponent]." + R1 + "shape"].as_py()
         ppose[ti[r[K].as_py()], r["key.laser_name"].as_py()] = arr(r["[LiDARPoseComponent]." + R1 + "values"]).reshape(sh)
 
-    acc = np.zeros((T, GRID, GRID, 3), np.float64)
-    cnt = np.zeros((T, GRID, GRID), np.int32)
-    src = np.zeros((T, GRID, GRID), np.uint8)
+    B = "[LiDARBoxComponent]."
+    bc = [K, B + "box.center.x", B + "box.center.y", B + "box.size.x", B + "box.size.y", B + "box.heading", B + "type", B + "num_lidar_points_in_box"]
+    tb = pq.read_table(files["lidar_box"], columns=bc).to_pydict()
+    allb = np.array([[ti[tb[K][i]]] + [tb[c][i] for c in bc[1:]] for i in range(len(tb[K])) if tb[K][i] in keep], np.float32).reshape(-1, 8)
+    obj = allb[np.isin(allb[:, 6], (1, 2, 4))]                             # vehicles, pedestrians, cyclists (3 = signs)
+    boxes = allb[(np.abs(allb[:, 1]) < HALF + 5) & (np.abs(allb[:, 2]) < HALF + 5)]
+    # colored lidar points per frame, in world coordinates (relative to the first pose so float32 keeps millimeters)
+    origin = pose[ts[0]][:3, 3].copy()
+    stat, dyn = [[] for _ in range(T)], [[] for _ in range(T)]            # per frame: lists of (xyz world, rgb, camera)
     for r in rows(files["lidar"], [K, "key.laser_name", "[LiDARComponent]." + R1 + "values", "[LiDARComponent]." + R1 + "shape"], keep):
         t, las = ti[r[K].as_py()], r["key.laser_name"].as_py()
         sh = r["[LiDARComponent]." + R1 + "shape"].as_py()
@@ -142,10 +161,10 @@ def process_segment(files, out):
             continue
         cal = lcal[las]
         pts = lidar_points(rng, cal["extr"], beam_inclinations(cal, sh[0]), ppose.get((t, las)), pose[ts[t]])
-        ok = (rng > 0) & (pr[..., 0] > 0) & (np.abs(pts[..., 0]) < HALF) & (np.abs(pts[..., 1]) < HALF) & (pts[..., 2] < Z_MAX)
+        ok = (rng > 0) & (pr[..., 0] > 0) & (np.abs(pts[..., 0]) < REACH) & (np.abs(pts[..., 1]) < REACH) & (pts[..., 2] < Z_MAX)
         p, q = pts[ok], pr[ok]
-        row = np.clip(((HALF - p[:, 0]) / CELL).astype(int), 0, GRID - 1)
-        col = np.clip(((HALF - p[:, 1]) / CELL).astype(int), 0, GRID - 1)
+        rgb = np.zeros((len(p), 3), np.uint8)
+        got = np.zeros(len(p), bool)
         for c in range(5):
             m = q[:, 0] == c + 1
             if not m.any() or (t, c) not in quarter:
@@ -153,17 +172,35 @@ def process_segment(files, out):
             img = quarter[t, c]
             u = np.clip((q[m, 1] * qscale[c]).astype(int), 0, img.shape[1] - 1)
             v = np.clip((q[m, 2] * qscale[c]).astype(int), 0, img.shape[0] - 1)
-            np.add.at(acc[t], (row[m], col[m]), img[v, u])
-            np.add.at(cnt[t], (row[m], col[m]), 1)
-            src[t, row[m], col[m]] |= np.uint8(1 << c)
-    mask = cnt > 0
-    bev = (acc / np.maximum(cnt, 1)[..., None]).round().astype(np.uint8)
+            rgb[m], got[m] = img[v, u], True
+        inb = in_boxes(p[:, :2], obj[obj[:, 0] == t])
+        world = (p @ pose[ts[t]][:3, :3].T + pose[ts[t]][:3, 3] - origin).astype(np.float32)
+        cam = q[:, 0].astype(np.uint8)
+        stat[t].append((world[got & ~inb], rgb[got & ~inb], cam[got & ~inb]))
+        dyn[t].append((world[got & inb], rgb[got & inb], cam[got & inb]))
+    del proj, ppose, quarter
 
-    B = "[LiDARBoxComponent]."
-    bc = [K, B + "box.center.x", B + "box.center.y", B + "box.size.x", B + "box.size.y", B + "box.heading", B + "type", B + "num_lidar_points_in_box"]
-    tb = pq.read_table(files["lidar_box"], columns=bc).to_pydict()
-    boxes = np.array([[ti[tb[K][i]]] + [tb[c][i] for c in bc[1:]] for i in range(len(tb[K])) if tb[K][i] in keep
-                      and abs(tb[bc[1]][i]) < HALF + 5 and abs(tb[bc[2]][i]) < HALF + 5], np.float32).reshape(-1, 8)
+    bev = np.zeros((T, GRID, GRID, 3), np.uint8)
+    mask = np.zeros((T, GRID, GRID), bool)
+    src = np.zeros((T, GRID, GRID), np.uint8)
+    cat = lambda parts: [np.concatenate([x[i] for x in parts]) if parts else np.zeros((0, 3) if i < 2 else (0,), np.float32) for i in range(3)]
+    for t in range(T):
+        # things that do not move: this frame and the kept frames within 1 s either side; labeled objects: this frame only
+        parts = [x for u in range(max(0, t - WINDOW), min(T, t + WINDOW + 1)) for x in stat[u]] + dyn[t]
+        w, rgb, cam = cat(parts)
+        inv = np.linalg.inv(pose[ts[t]])
+        p = (w.astype(np.float64) + origin) @ inv[:3, :3].T + inv[:3, 3]
+        ok = (np.abs(p[:, 0]) < HALF) & (np.abs(p[:, 1]) < HALF) & (p[:, 2] < Z_MAX)
+        row = ((HALF - p[ok, 0]) / CELL).astype(int).clip(0, GRID - 1)
+        col = ((HALF - p[ok, 1]) / CELL).astype(int).clip(0, GRID - 1)
+        flat = row * GRID + col
+        n = np.bincount(flat, minlength=GRID * GRID)
+        for ch in range(3):
+            bev[t, ..., ch] = (np.bincount(flat, rgb[ok, ch].astype(np.float64), GRID * GRID) / np.maximum(n, 1)).round().reshape(GRID, GRID)
+        mask[t] = (n > 0).reshape(GRID, GRID)
+        for c in range(5):
+            src[t] |= (np.bincount(flat[cam[ok] == c + 1], minlength=GRID * GRID) > 0).reshape(GRID, GRID).astype(np.uint8) << c
+
     np.savez_compressed(out, bev=bev, mask=mask, src=src, cams=cams, intr=intr, extr=extr, cam_h=cam_h,
                         pose=np.stack([pose[t] for t in ts]), boxes=boxes, ts=np.array(ts))
     return T, float(mask.mean())
